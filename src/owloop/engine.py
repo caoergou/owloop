@@ -21,13 +21,22 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from owloop import questions as questions_mod
 from owloop import spec_queue
 from owloop.adapters import AgentAdapter, AgentResult
+from owloop.channels import (
+    STEER_VERB,
+    AnswerChannel,
+    Reply,
+    is_night,
+    match_reply,
+    render_question,
+)
 from owloop.learnings import (
     append_learning,
     extract_learnings,
@@ -59,7 +68,14 @@ loop will pick the same spec again), commit and push, then output
 If you hit an external blocker (missing API key, unavailable dependency), output
 `<promise>BLOCKED:reason</promise>` and the loop will stop. If you need a human
 decision before continuing, output `<promise>DECIDE:question</promise>` and the
-loop will stop to ask for guidance.
+loop will ask the human through its notification channels. When you emit DECIDE,
+first emit a structured question block so the human can answer from a phone:
+
+<question>{"title": "one-line question", "context": "what you were doing and why you are stuck (max 600 chars)", "tried": "what you attempted and the key error", "options": [{"key": "1", "label": "...", "consequence": "one line", "recommended": true}, {"key": "2", "label": "...", "consequence": "one line"}]}</question>
+
+Options must be mutually exclusive, each with a one-line consequence, and
+exactly one marked recommended. A previously answered question appears in your
+prompt as steering — follow it instead of asking again.
 
 If you discover a useful operational fact during this iteration (e.g., "tests
 require a running database", "use poetry not pip"), wrap it in
@@ -130,6 +146,15 @@ class EngineConfig:
     # When True, run exactly one iteration, skip push, revert any commit the
     # iteration made, and produce a DryRunReport instead of looping.
     dry_run: bool = False
+    # Answer channels (issue #53, Layer 6). Best-effort transport: a dead
+    # channel never interrupts the loop. When a bidirectional channel is
+    # configured, a DECIDE question waits up to ``question_wait_minutes`` for
+    # a human answer before falling back to stopping the run.
+    channels: list[AnswerChannel] = field(default_factory=list)
+    question_wait_minutes: int = 30
+    # Quiet hours (start, end) during which questions are rendered as the
+    # safe recommendation-first binary ("the drunk test").
+    quiet_hours: tuple[int, int] = (22, 8)
 
 
 @dataclass
@@ -675,6 +700,17 @@ class OwloopEngine:
                 f"{steering}"
             )
 
+        next_spec = spec_queue.get_next_ready_spec(self.specs_dir)
+        if next_spec is not None:
+            spec_steering = questions_mod.load_spec_steering(self.cwd, next_spec.name)
+            if spec_steering:
+                self._emit("spec_steering_loaded", spec=next_spec.name)
+                sections.append(
+                    f"A human answered questions about `{next_spec.name}` through a "
+                    "notification channel. Follow these decisions instead of asking again.\n\n"
+                    f"{spec_steering}"
+                )
+
         notes = self._read_run_notes()
         if notes is not None:
             self._emit("run_notes_loaded", path=str(self.cwd / "run-notes.md"))
@@ -740,6 +776,146 @@ class OwloopEngine:
             else:
                 failed += 1
         return passed, failed
+
+    # ---- answer channels (issue #53, Layer 6) -------------------------------
+
+    def _bidirectional_channels(self) -> list[AnswerChannel]:
+        return [channel for channel in self.config.channels if channel.bidirectional]
+
+    def _notify_channels(self, text: str) -> None:
+        """Best-effort broadcast; a dead channel costs delivery, never the loop."""
+        for channel in self.config.channels:
+            try:
+                delivered = channel.notify(text)
+            except Exception as exc:  # transport bugs must not kill the run
+                delivered = False
+                self._emit("channel_error", channel=channel.name, error=str(exc))
+            if not delivered:
+                self._emit("notify_failed", channel=channel.name)
+
+    def _raise_question(self, kind: str, result: IterationResult) -> questions_mod.Question:
+        """Persist a Question (source of truth) and post it to every channel."""
+        status = self._spec_status()
+        question = questions_mod.build_question(
+            kind,
+            result.promise_payload,
+            result.stdout,
+            spec=status["first_incomplete"] or "",
+            iteration=result.iteration,
+            branch=self._current_branch(),
+            deadline_minutes=self.config.question_wait_minutes,
+        )
+        questions_mod.save_question(self.cwd, question)
+        self._emit(
+            "question_created",
+            question_id=question.id,
+            title=question.title,
+            low_fidelity=question.low_fidelity,
+        )
+
+        night = is_night(datetime.now().hour, self.config.quiet_hours)
+        text, buttons = render_question(question, night=night)
+        posted = False
+        for channel in self.config.channels:
+            try:
+                if channel.post_question(question, text, buttons):
+                    posted = True
+                    self._emit("question_posted", question_id=question.id, channel=channel.name)
+                else:
+                    self._emit("question_post_failed", question_id=question.id, channel=channel.name)
+            except Exception as exc:
+                self._emit("channel_error", channel=channel.name, error=str(exc))
+        if posted:
+            question.status = "posted"
+            questions_mod.save_question(self.cwd, question)
+        return question
+
+    def _route_reply(self, reply: Reply, pending: list[questions_mod.Question]) -> questions_mod.Question | None:
+        """Apply one inbound reply; returns the question it answered, if any."""
+        question, key = match_reply(reply, pending)
+        if question is None:
+            return None
+        if key == STEER_VERB:
+            text = reply.text.split(None, 1)[1] if len(reply.text.split(None, 1)) > 1 else ""
+            questions_mod.record_answer(self.cwd, question, key="", text=text, sender=reply.sender)
+        elif key == questions_mod.SKIP_OPTION_KEY or question.find_option(key) is not None:
+            # Skip is always a valid answer, even when it isn't a listed
+            # option — the reply syntax advertises /skip on every question.
+            questions_mod.record_answer(self.cwd, question, key=key, text=reply.text, sender=reply.sender)
+        else:
+            return None
+        questions_mod.apply_answer_as_steering(self.cwd, question)
+        ack_text = (
+            f"✅ {question.id} answered by {reply.sender} — applies at the next "
+            f"iteration on {question.spec or 'this run'}."
+        )
+        for channel in self._bidirectional_channels():
+            try:
+                channel.ack(question, ack_text)
+            except Exception as exc:
+                self._emit("channel_error", channel=channel.name, error=str(exc))
+        self._emit("question_answered", question_id=question.id, key=question.answer_key, by=question.answered_by)
+        return question
+
+    def _await_answer(self, question: questions_mod.Question) -> str:
+        """Wait (bounded) for a human answer; returns 'answered' | 'skipped' | 'expired'.
+
+        Only called for DECIDE. Without a bidirectional channel there is
+        nothing to wait for and the question expires immediately.
+        """
+        channels = self._bidirectional_channels()
+        if not channels or self.config.question_wait_minutes <= 0:
+            questions_mod.mark_expired(self.cwd, question)
+            return "expired"
+
+        deadline = time.monotonic() + self.config.question_wait_minutes * 60
+        self._emit("question_waiting", question_id=question.id, minutes=self.config.question_wait_minutes)
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            cycle_start = time.monotonic()
+            for channel in channels:
+                try:
+                    replies = channel.poll_replies(timeout=min(20.0, max(1.0, remaining)))
+                except Exception as exc:
+                    self._emit("channel_error", channel=channel.name, error=str(exc))
+                    replies = []
+                for reply in replies:
+                    answered = self._route_reply(reply, [question])
+                    if answered is not None:
+                        return "skipped" if answered.answer_key == questions_mod.SKIP_OPTION_KEY else "answered"
+            # Real transports long-poll (block) inside poll_replies; if a
+            # cycle returned instantly with nothing (e.g. transport error),
+            # pace the loop instead of busy-spinning until the deadline.
+            if time.monotonic() - cycle_start < 1.0:
+                time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+        questions_mod.mark_expired(self.cwd, question)
+        self._emit("question_expired", question_id=question.id)
+        for channel in channels:
+            try:
+                channel.ack(question, f"⏰ {question.id} expired — safe default applied (loop stopped for review).")
+            except Exception as exc:
+                self._emit("channel_error", channel=channel.name, error=str(exc))
+        return "expired"
+
+    def _idle_poll(self, delay: float) -> None:
+        """Between iterations: the long-poll *is* the sleep.
+
+        Replies arriving here are routed to any pending questions on disk;
+        they apply at the next iteration boundary, never mid-iteration.
+        """
+        channels = self._bidirectional_channels()
+        if not channels or delay <= 0:
+            time.sleep(delay)
+            return
+        pending = questions_mod.pending_questions(self.cwd)
+        for channel in channels:
+            try:
+                replies = channel.poll_replies(timeout=delay / len(channels))
+            except Exception as exc:
+                self._emit("channel_error", channel=channel.name, error=str(exc))
+                continue
+            for reply in replies:
+                self._route_reply(reply, pending)
 
     def run_iteration(self, iteration: int) -> IterationResult:
         owloop_dir = resolve_owloop_dir(self.cwd)
@@ -1016,12 +1192,23 @@ class OwloopEngine:
                     stopped_reason = "blocked"
                     blocker = result.promise_payload
                     self._emit("blocked", payload=result.promise_payload)
+                    self._notify_channels(
+                        f"🦉 owloop is blocked: {result.promise_payload}\n"
+                        f"The loop stopped on branch {branch}; nothing merges until you look."
+                    )
                     break
                 elif result.promise_state == "DECIDE":
-                    stopped_reason = "decide"
-                    decision_question = result.promise_payload
-                    self._emit("decide", payload=result.promise_payload)
-                    break
+                    question = self._raise_question("decide", result)
+                    resolution = self._await_answer(question)
+                    if resolution == "answered":
+                        # Not a failure: the next iteration retries this spec
+                        # with the human's decision injected as steering.
+                        consecutive_failures = 0
+                    else:
+                        stopped_reason = "decide"
+                        decision_question = result.promise_payload
+                        self._emit("decide", payload=result.promise_payload)
+                        break
                 else:
                     consecutive_failures += 1
                     if consecutive_failures >= self.config.max_consecutive_failures:
@@ -1050,7 +1237,7 @@ class OwloopEngine:
                     self.config.base_retry_delay * (2**backoff_level),
                     self.config.max_retry_delay,
                 )
-                time.sleep(delay)
+                self._idle_poll(delay)
         except KeyboardInterrupt:
             stopped_reason = "interrupted"
             self._emit("interrupted", iteration=iteration)
@@ -1078,6 +1265,14 @@ class OwloopEngine:
             dry_run_report=dry_run_report,
         )
         self._write_summary(summary)
+        if stopped_reason not in ("blocked",):  # blocked already sent its own message
+            spec_state = self._spec_status()
+            done = spec_state["spec_count"] - spec_state["incomplete_count"]
+            self._notify_channels(
+                f"🌅 owloop run finished: {stopped_reason} after {iteration} iteration(s).\n"
+                f"Specs: {done}/{spec_state['spec_count']} complete · branch {branch}\n"
+                f"Tokens: {self.tokens_used:,}"
+            )
         return summary
 
     def _write_summary(self, summary: RunSummary) -> None:

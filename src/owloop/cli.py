@@ -19,6 +19,7 @@ from rich.text import Text
 from owloop import _brand
 from owloop.adapters import get_adapter
 from owloop.backpressure import discover_and_save
+from owloop.channels import channels_from_env
 from owloop.engine import EngineConfig, OwloopEngine, RunSummary
 from owloop.paths import resolve_specs_dir
 from owloop.report import ReportGenerator
@@ -709,7 +710,16 @@ def _run_engine(
     session_id: str | None = None, resume: bool = False,
     no_tui: bool = False, dry_run: bool = False,
     max_tokens_per_iteration: int = 0,
+    channels: str = "", question_wait: int = 30,
 ) -> None:
+    channel_list = []
+    if channels:
+        try:
+            channel_list = channels_from_env(channels.split(","), os.environ)
+        except ValueError as exc:
+            Console(no_color=no_color).print(f"[red]Error:[/] {exc}")
+            raise SystemExit(1) from None
+
     config = EngineConfig(
         project_dir=Path.cwd(),
         max_iterations=max_iterations,
@@ -722,6 +732,8 @@ def _run_engine(
         session_id=session_id,
         resume=resume,
         dry_run=dry_run,
+        channels=channel_list,
+        question_wait_minutes=question_wait,
     )
     adapter = get_adapter(
         agent,
@@ -870,8 +882,21 @@ def _print_dry_run_report(console: Console, summary: RunSummary) -> None:
     help="Kill a single iteration early if it exceeds N tokens (0 = unlimited; "
     "supports k/w/m shorthand).", show_default=True,
 )
+@click.option(
+    "--channels", default="",
+    help="Comma-separated answer channels (telegram, ntfy). Telegram needs "
+    "OWLOOP_TELEGRAM_BOT_TOKEN + OWLOOP_TELEGRAM_CHAT_ID; ntfy needs "
+    "OWLOOP_NTFY_TOPIC. A DECIDE question is pushed to the channel and, on "
+    "telegram, can be answered from your phone without stopping the loop.",
+)
+@click.option(
+    "--question-wait", type=int, default=30, show_default=True,
+    help="Minutes to wait for a human answer to a DECIDE question before "
+    "applying the safe default (only with a bidirectional channel).",
+)
 @_common_run_options
 def run(max_iterations: int, resume: bool, dry_run: bool, no_tui: bool, max_tokens_per_iteration: int,
+        channels: str, question_wait: int,
         worktree: bool, model: str, agent: str, verifier_model: str | None, subagents: bool,
         idle_timeout: float, max_duration: int, max_tokens: int) -> None:
     """Start the autonomous coding loop."""
@@ -893,6 +918,8 @@ def run(max_iterations: int, resume: bool, dry_run: bool, no_tui: bool, max_toke
         no_tui=no_tui,
         dry_run=dry_run,
         max_tokens_per_iteration=max_tokens_per_iteration,
+        channels=channels,
+        question_wait=question_wait,
     )
 
 

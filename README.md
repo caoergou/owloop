@@ -137,6 +137,29 @@ Specs are **constraint-oriented**: define what to do, what's off-limits, and mak
 > If you can write a shell command that verifies "done", it's a good owloop task.
 > If "done" requires a human to look and decide, it's not.
 
+## Answer Channels
+
+When the loop hits a `DECIDE` question overnight, it can ask you on your phone
+instead of stopping cold:
+
+```bash
+export OWLOOP_TELEGRAM_BOT_TOKEN=...   # from @BotFather
+export OWLOOP_TELEGRAM_CHAT_ID=...     # your chat with the bot
+owloop run --channels telegram --question-wait 30
+```
+
+- **Telegram** is bidirectional (long-polling — no public endpoint needed): the
+  question arrives with inline buttons; tap one, or reply `1` / `/skip` /
+  `/steer <guidance>`, and the loop applies your decision at the next iteration.
+- **ntfy** (`OWLOOP_NTFY_TOPIC`) is notify-only: pushes for questions, blockers,
+  and the end-of-run summary.
+- During quiet hours (22:00–08:00) questions are rendered as a safe binary —
+  approve the agent's recommendation or skip until morning. Both answers are
+  harmless: everything stays on the isolated branch, nothing merges overnight.
+- Only your configured chat is heard; replies from anyone else are silently
+  dropped. If nobody answers before `--question-wait` expires, the safe default
+  applies and the full question is preserved in `.owloop/questions/` for review.
+
 ## Compared To
 
 | | owloop | Claude Code `/goal` |
