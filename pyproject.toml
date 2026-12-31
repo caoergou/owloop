@@ -29,9 +29,9 @@ dependencies = [
 owloop = "owloop.cli:main"
 
 [project.urls]
-Homepage = "https://eric.run.place/owloop/"
+Homepage = "https://owloop.itseric.dev/"
 Repository = "https://github.com/caoergou/owloop"
-Documentation = "https://eric.run.place/owloop/"
+Documentation = "https://owloop.itseric.dev/"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/owloop"]
