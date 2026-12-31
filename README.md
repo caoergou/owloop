@@ -8,7 +8,7 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-d4a025)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-d4a025)](https://python.org)
 [![CI](https://github.com/caoergou/owloop/actions/workflows/ci.yml/badge.svg)](https://github.com/caoergou/owloop/actions/workflows/ci.yml)
-[![Website](https://img.shields.io/badge/website-eric.run.place%2Fowloop-d4a025)](https://eric.run.place/owloop/)
+[![Website](https://img.shields.io/badge/website-itseric.dev%2Fowloop-d4a025)](https://itseric.dev/owloop/)
 
 *Your code evolves while you sleep.*
 
